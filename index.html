@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>STEEP VR — tea for ghosts</title>
+<style>
+ html,body{margin:0;height:100%;overflow:hidden;background:#07131f;font-family:system-ui,sans-serif;color:#eaf6f6}
+ #ui{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:20px;box-sizing:border-box;background:radial-gradient(ellipse at 50% 80%,#123a4a,#07131f 70%);z-index:2}
+ h1{font-size:52px;margin:0;letter-spacing:6px;color:#7fe7dc;text-shadow:0 0 24px #1b7f7a}
+ p{max-width:560px;line-height:1.5;margin:0;color:#cfe8e8}
+ .row{display:flex;gap:12px;flex-wrap:wrap;justify-content:center}
+ button{font-size:19px;padding:14px 26px;border-radius:14px;border:2px solid #7fe7dc;background:#0d2b3a;color:#eaf6f6;cursor:pointer}
+ button:hover:not(:disabled){background:#155263} button:disabled{opacity:.35;cursor:default}
+ #hint{font-size:14px;color:#8fb8b8} canvas{display:block}
+ #flat{position:fixed;left:10px;bottom:10px;font-size:13px;color:#cfe8e8;background:rgba(0,0,0,.45);padding:8px 12px;border-radius:10px;display:none;max-width:90vw;z-index:2}
+</style>
+<script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js"}}</script>
+</head><body>
+<div id="ui">
+ <h1>🫖 STEEP VR</h1>
+ <p>You are the teapot lighthouse keeper. Ghosts drift in wanting tea brewed <b>exactly</b> right.<br>
+ <b>Hold trigger on the kettle</b> — release in the temperature zone.<br>
+ <b>Hold trigger on the teapot</b> — release in the strength zone.<br>
+ <b>Tap the jars</b> for honey / lemon / milk. Then <b>point at the ghost + trigger</b> to serve.<br>
+ Three ghosts fading = night over. Point at the moon to restart.</p>
+ <div class="row">
+  <button id="btnVR" disabled>Enter VR 🌌</button>
+  <button id="btnAR" disabled>Enter AR 🛋️</button>
+  <button id="btnFlat">Play flat 🖱️</button>
+ </div>
+ <div id="hint">Checking headset support…</div>
+</div>
+<div id="flat">Hold mouse on kettle → release in zone · hold teapot → release in zone · click jars · click ghost to serve · click moon to restart</div>
+
+<script type="module">
+import * as THREE from 'three';
+
+/* ---------- pure logic (tested headlessly) ---------- */
+const Logic = {
+  makeOrder(level, rnd=Math.random){
+    const temps=[{name:'cool',lo:15,hi:35},{name:'warm',lo:40,hi:60},
+                 {name:'hot',lo:65,hi:82},{name:'boiling',lo:86,hi:100}];
+    const strengths=[{name:'weak',lo:10,hi:32},{name:'medium',lo:40,hi:62},{name:'strong',lo:70,hi:92}];
+    const shrink=Math.min(6, level*0.7);
+    const t=temps[Math.floor(rnd()*temps.length)], s=strengths[Math.floor(rnd()*strengths.length)];
+    const extras=[]; const pool=['honey','lemon','milk'];
+    const nExtra = level<2 ? (rnd()<0.6?1:0) : (rnd()<0.5?1:2);
+    while(extras.length<nExtra){ const e=pool[Math.floor(rnd()*pool.length)]; if(!extras.includes(e)) extras.push(e); }
+    return {temp:{...t,lo:t.lo+shrink,hi:t.hi-shrink}, strength:{...s,lo:s.lo+shrink,hi:s.hi-shrink},
+            extras, patience: Math.max(22, 42-level*2.2)};
+  },
+  zoneScore(value, zone){
+    if(value>=zone.lo && value<=zone.hi){ const c=(zone.lo+zone.hi)/2, half=(zone.hi-zone.lo)/2||1;
+      return Math.round(100-30*Math.abs(value-c)/half); }
+    const d = value<zone.lo ? zone.lo-value : value-zone.hi;
+    return Math.max(0, Math.round(60-d*2.2));
+  },
+  extrasScore(want, got){
+    const w=new Set(want), g=new Set(got); let ok=0;
+    w.forEach(e=>{ if(g.has(e)) ok++; }); g.forEach(e=>{ if(!w.has(e)) ok-=0.7; });
+    if(w.size===0) return g.size===0?100:40;
+    return Math.max(0, Math.round(100*ok/w.size));
+  },
+  serveScore(order, tempVal, steepVal, extras, combo){
+    const parts={temp:Logic.zoneScore(tempVal,order.temp),
+                 steep:Logic.zoneScore(steepVal,order.strength),
+                 extras:Logic.extrasScore(order.extras,extras)};
+    const avg=(parts.temp+parts.steep+parts.extras)/3;
+    const total=Math.round(avg*(1+Math.min(combo,10)*0.08));
+    return {parts, avg:Math.round(avg), total,
+            verdict: avg>=88?'PERFECT BREW! ✨':avg>=68?'Delighted ghost!':avg>=45?'Content ghost.':'Barely tea…'};
+  }
+};
+if (typeof window!=='undefined') window.__steepLogic = Logic;
+
+/* ---------- audio ---------- */
+let AC=null; function beep(f,d=0.15,type='sine',g=0.12){ try{
+  AC=AC||new (window.AudioContext||window.webkitAudioContext)();
+  const o=AC.createOscillator(), gn=AC.createGain(); o.type=type; o.frequency.value=f;
+  gn.gain.setValueAtTime(g,AC.currentTime); gn.gain.exponentialRampToValueAtTime(0.001,AC.currentTime+d);
+  o.connect(gn).connect(AC.destination); o.start(); o.stop(AC.currentTime+d);}catch(e){} }
+const sfx={ heat:()=>beep(220+state.temp*4,.08,'sawtooth',.03), ding:()=>beep(880,.35),
+  pop:()=>beep(520,.09,'triangle'), good:()=>{[660,880,1100].forEach((f,i)=>setTimeout(()=>beep(f,.25),i*90));},
+  bad:()=>beep(160,.4,'sawtooth',.08), fade:()=>beep(300,.6,'sine',.06) };
+
+/* ---------- scene ---------- */
+const renderer=new THREE.WebGLRenderer({antialias:true,alpha:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2)); renderer.setSize(innerWidth,innerHeight);
+renderer.xr.enabled=true; document.body.appendChild(renderer.domElement);
+const scene=new THREE.Scene(); scene.background=new THREE.Color(0x07131f);
+const camera=new THREE.PerspectiveCamera(70,innerWidth/innerHeight,0.05,100);
+camera.position.set(0,1.55,0.4);
+const rig=new THREE.Group(); rig.add(camera); scene.add(rig);
+scene.add(new THREE.HemisphereLight(0xbfe8ff,0x1a2b33,1.1));
+const lamp=new THREE.PointLight(0xffd9a0,18,8); lamp.position.set(0,2.1,-1.4); scene.add(lamp);
+
+const M=(c,r=0.8,extra={})=>new THREE.MeshStandardMaterial({color:c,roughness:r,...extra});
+function box(w,h,d,c,x,y,z,parent=scene){const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),M(c));m.position.set(x,y,z);parent.add(m);return m;}
+function sph(r,c,x,y,z,parent=scene,extra={}){const m=new THREE.Mesh(new THREE.SphereGeometry(r,20,16),M(c,0.6,extra));m.position.set(x,y,z);parent.add(m);return m;}
+function cyl(rt,rb,h,c,x,y,z,parent=scene,extra={}){const m=new THREE.Mesh(new THREE.CylinderGeometry(rt,rb,h,20),M(c,0.7,extra));m.position.set(x,y,z);parent.add(m);return m;}
+
+/* VR-only harbour dressing (hidden in AR passthrough) */
+const harbour=new THREE.Group(); scene.add(harbour);
+let beamPivot=null;
+{ const sea=new THREE.Mesh(new THREE.CircleGeometry(30,40),M(0x0d3a52,0.35));
+  sea.rotation.x=-Math.PI/2; sea.position.y=-0.02; harbour.add(sea);
+  cyl(1.6,2.4,0.5,0x3a4a52,0,0.22,-1.6,harbour);
+  const lh=new THREE.Group(); lh.position.set(-4.2,0,-6); harbour.add(lh);
+  cyl(0.55,0.8,4.4,0xe8e2d4,0,2.2,0,lh); cyl(0.62,0.62,0.7,0xc94f4f,0,3.1,0,lh);
+  cyl(0.62,0.62,0.7,0xc94f4f,0,1.5,0,lh); cyl(0.45,0.45,0.6,0x22303a,0,4.7,0,lh);
+  sph(0.3,0xffe9a8,0,4.7,0,lh,{emissive:0xffd166,emissiveIntensity:2});
+  const beam=new THREE.Mesh(new THREE.ConeGeometry(1.6,11,20,1,true),
+    new THREE.MeshBasicMaterial({color:0xffe9a8,transparent:true,opacity:0.13,side:THREE.DoubleSide,depthWrite:false}));
+  beam.rotation.z=Math.PI/2.15; beam.position.set(5.2,4.7,0);
+  beamPivot=new THREE.Group(); beamPivot.add(beam); lh.add(beamPivot);
+  const starGeo=new THREE.BufferGeometry(), pts=[];
+  for(let i=0;i<500;i++){const a=Math.random()*Math.PI*2,e=Math.random()*0.9+0.12,r=26;
+    pts.push(Math.cos(a)*Math.cos(e)*r,Math.sin(e)*r,Math.sin(a)*Math.cos(e)*r-4);}
+  starGeo.setAttribute('position',new THREE.Float32BufferAttribute(pts,3));
+  harbour.add(new THREE.Points(starGeo,new THREE.PointsMaterial({color:0xcfe8ff,size:0.09})));
+  [-2.4,-1.2,1.2,2.4].forEach(x=>{cyl(0.06,0.06,1.5,0x5a4230,x,0.75,-3.4,harbour);
+    sph(0.11,0xffd9a0,x,1.58,-3.4,harbour,{emissive:0xffb84d,emissiveIntensity:1.6});});
+}
+const moon=sph(0.55,0xf4ecd8,3.4,4.6,-7,scene,{emissive:0xcfc39a,emissiveIntensity:0.7});
+moon.name='moon';
+
+/* table + props (both modes; in AR this sits in the real room) */
+const table=new THREE.Group(); table.position.set(0,0,-1.55); scene.add(table);
+box(2.0,0.08,0.75,0x6b4a2f,0,0.92,0,table);
+[[-0.9,-0.3],[0.9,-0.3],[-0.9,0.3],[0.9,0.3]].forEach(([x,z])=>box(0.08,0.92,0.08,0x54381f,x,0.46,z,table));
+
+function makeKettle(){ const g=new THREE.Group();
+  cyl(0.13,0.16,0.24,0xb8c4cc,0,0.12,0,g); cyl(0.05,0.05,0.05,0x333333,0,0.27,0,g);
+  const spout=cyl(0.025,0.045,0.2,0xb8c4cc,0.17,0.16,0,g); spout.rotation.z=-0.8;
+  const handle=new THREE.Mesh(new THREE.TorusGeometry(0.11,0.02,8,20,Math.PI),M(0x333333));
+  handle.position.set(-0.05,0.26,0); g.add(handle);
+  const glow=sph(0.1,0xff6b35,0,0.03,0,g,{emissive:0xff4400,emissiveIntensity:0,transparent:true,opacity:0.85});
+  g.userData.glow=glow; return g; }
+function makeTeapot(){ const g=new THREE.Group();
+  const body=sph(0.17,0x1fa8a0,0,0.15,0,g); body.scale.y=0.82;
+  cyl(0.06,0.08,0.05,0x17837c,0,0.3,0,g); sph(0.035,0xffd166,0,0.35,0,g);
+  const spout=cyl(0.02,0.05,0.22,0x1fa8a0,0.2,0.18,0,g); spout.rotation.z=-0.9;
+  const handle=new THREE.Mesh(new THREE.TorusGeometry(0.1,0.022,8,20,Math.PI),M(0x17837c));
+  handle.position.set(-0.18,0.16,0); handle.rotation.z=Math.PI/2; g.add(handle);
+  [-0.07,0.07].forEach(x=>cyl(0.018,0.018,0.09,0x333333,x,-0.02,0,g));
+  const tea=cyl(0.11,0.11,0.02,0x8a5a20,0,0.27,0,g); tea.visible=false; g.userData.tea=tea;
+  return g; }
+function makeJar(color,label){ const g=new THREE.Group();
+  cyl(0.075,0.075,0.16,0xdfe9ea,0,0.08,0,g,{transparent:true,opacity:0.55});
+  cyl(0.065,0.065,0.11,color,0,0.06,0,g); cyl(0.08,0.08,0.03,0x8a6a3a,0,0.175,0,g);
+  const ring=new THREE.Mesh(new THREE.TorusGeometry(0.1,0.012,8,28),
+    new THREE.MeshBasicMaterial({color:0x7fe7dc})); ring.rotation.x=Math.PI/2; ring.position.y=0.01;
+  ring.visible=false; g.add(ring); g.userData.ring=ring; g.userData.label=label; return g; }
+
+const kettle=makeKettle(); kettle.position.set(-0.55,0.96,0); kettle.name='kettle'; table.add(kettle);
+const teapot=makeTeapot(); teapot.position.set(-0.05,0.96,0); teapot.name='teapot'; table.add(teapot);
+const jars={}; [['honey',0xf2a81d,0.42],['lemon',0xf7e14a,0.66],['milk',0xffffff,0.9]].forEach(([n,c,x])=>{
+  const j=makeJar(c,n); j.position.set(x,0.96,0); j.name='jar:'+n; table.add(j); jars[n]=j; });
+
+function makeGauge(color){ const g=new THREE.Group();
+  box(0.42,0.055,0.02,0x10222e,0,0,0,g);
+  const zone=box(0.1,0.06,0.025,color,0,0,0.004,g);
+  const needle=box(0.016,0.1,0.03,0xffffff,-0.21,0,0.01,g);
+  g.userData={zone,needle}; return g; }
+const tempGauge=makeGauge(0xff9f45); tempGauge.position.set(-0.55,1.5,-1.55); scene.add(tempGauge);
+const steepGauge=makeGauge(0x1fa8a0); steepGauge.position.set(-0.05,1.5,-1.55); scene.add(steepGauge);
+function setGauge(g,value,zone){ g.userData.needle.position.x=-0.21+0.42*(value/100);
+  const w=0.42*(zone.hi-zone.lo)/100; g.userData.zone.scale.x=w/0.1;
+  g.userData.zone.position.x=-0.21+0.42*((zone.lo+zone.hi)/2/100); }
+
+function makeGhost(){ const g=new THREE.Group();
+  const mat=new THREE.MeshStandardMaterial({color:0xdff4ff,transparent:true,opacity:0.82,roughness:0.3,emissive:0x88ccee,emissiveIntensity:0.25});
+  const head=new THREE.Mesh(new THREE.SphereGeometry(0.24,24,18),mat); head.position.y=0.32; g.add(head);
+  const body=new THREE.Mesh(new THREE.CylinderGeometry(0.24,0.3,0.55,24,1,true),mat); body.position.y=-0.05; g.add(body);
+  [-0.09,0.09].forEach(x=>sph(0.035,0x10222e,x,0.38,0.21,g));
+  const mouth=sph(0.045,0x10222e,0,0.24,0.22,g); mouth.scale.y=1.4;
+  [-0.16,0.16].forEach(x=>sph(0.05,0xffb7c9,x,0.28,0.19,g,{transparent:true,opacity:0.8}));
+  const ring=new THREE.Mesh(new THREE.TorusGeometry(0.42,0.022,8,40),
+    new THREE.MeshBasicMaterial({color:0x7fe7dc})); ring.position.y=0.15; g.add(ring);
+  g.userData={mat,ring,mouth}; return g; }
+const ghost=makeGhost(); ghost.position.set(0.55,1.45,-2.5); ghost.name='ghost'; scene.add(ghost);
+
+const bubbleCanvas=document.createElement('canvas'); bubbleCanvas.width=512; bubbleCanvas.height=256;
+const bubbleTex=new THREE.CanvasTexture(bubbleCanvas);
+const bubble=new THREE.Sprite(new THREE.SpriteMaterial({map:bubbleTex,transparent:true,depthTest:false}));
+bubble.scale.set(1.15,0.58,1); bubble.position.set(0.55,2.35,-2.5); scene.add(bubble);
+function drawBubble(lines){ const c=bubbleCanvas.getContext('2d'); c.clearRect(0,0,512,256);
+  c.fillStyle='rgba(10,30,44,0.88)'; c.beginPath(); c.roundRect(8,8,496,240,36); c.fill();
+  c.strokeStyle='#7fe7dc'; c.lineWidth=5; c.stroke();
+  c.fillStyle='#eaf6f6'; c.textAlign='center';
+  lines.forEach((l,i)=>{ c.font=(i===0?'bold 44px':'38px')+' system-ui'; c.fillText(l,256,72+i*56); });
+  bubbleTex.needsUpdate=true; }
+
+const hudCanvas=document.createElement('canvas'); hudCanvas.width=640; hudCanvas.height=320;
+const hudTex=new THREE.CanvasTexture(hudCanvas);
+const hud=new THREE.Mesh(new THREE.PlaneGeometry(1.25,0.62),
+  new THREE.MeshBasicMaterial({map:hudTex,transparent:true}));
+hud.position.set(0,2.25,-2.2); scene.add(hud);
+function drawHUD(){ const c=hudCanvas.getContext('2d'); c.clearRect(0,0,640,320);
+  c.fillStyle='rgba(8,24,36,0.82)'; c.beginPath(); c.roundRect(6,6,628,308,28); c.fill();
+  c.strokeStyle='#2b7f7a'; c.lineWidth=4; c.stroke(); c.textAlign='center'; c.fillStyle='#7fe7dc';
+  c.font='bold 46px system-ui'; c.fillText('🫖 STEEP VR',320,62);
+  c.fillStyle='#eaf6f6'; c.font='36px system-ui';
+  if(state.over){ c.fillText('Night over!',320,130); c.fillText('Score '+state.score+' · served '+state.served,320,182);
+    c.fillStyle='#ffd166'; c.fillText('Point at the moon 🌙 to restart',320,244); }
+  else{ c.fillText('Score '+state.score+'   Combo ×'+state.combo,320,126);
+    c.fillText('Served '+state.served+'   Faded '+'👻'.repeat(state.fades)+'○'.repeat(Math.max(0,3-state.fades)),320,180);
+    c.fillStyle='#ffd166'; c.font='33px system-ui'; c.fillText(state.msg,320,244); }
+  hudTex.needsUpdate=true; }
+
+/* ---------- game state ---------- */
+let sessionMode='flat';
+const state={score:0,combo:0,served:0,fades:0,level:1,over:false,msg:'A ghost approaches…',
+  order:null,temp:0,steep:0,extras:new Set(),heated:false,steeped:false,
+  patience:1,patienceMax:1,holding:null,ghostT:0,react:0};
+function newGhost(){ state.order=Logic.makeOrder(state.level);
+  state.temp=0; state.steep=0; state.extras.clear(); state.heated=false; state.steeped=false;
+  state.patience=state.patienceMax=state.order.patience; state.ghostT=0;
+  Object.values(jars).forEach(j=>j.userData.ring.visible=false);
+  teapot.userData.tea.visible=false; ghost.visible=true; bubble.visible=true;
+  ghost.userData.mouth.scale.set(1,1.4,1);
+  const o=state.order;
+  drawBubble(['☕ my tea, please:', '🌡 '+o.temp.name+'  ·  🍃 '+o.strength.name,
+              o.extras.length? o.extras.map(e=>({honey:'🍯 honey',lemon:'🍋 lemon',milk:'🥛 milk'}[e])).join('  ') : 'nothing extra']);
+  state.msg='Heat the kettle! 🔥'; drawHUD(); }
+function restart(){ Object.assign(state,{score:0,combo:0,served:0,fades:0,level:1,over:false});
+  moon.visible=true; newGhost(); sfx.ding(); }
+function serve(){ if(state.over||!state.order) return;
+  if(!state.heated){ state.msg='Heat the kettle first!'; drawHUD(); return; }
+  if(!state.steeped){ state.msg='Steep the teapot first!'; drawHUD(); return; }
+  const r=Logic.serveScore(state.order,state.temp,state.steep,[...state.extras],state.combo);
+  state.score+=r.total; state.served++;
+  if(r.avg>=68){ state.combo++; sfx.good(); } else { state.combo=0; sfx.bad(); }
+  state.msg=r.verdict+' +'+r.total; state.react=1.6;
+  ghost.userData.mouth.scale.set(r.avg>=68?1.6:0.7,r.avg>=68?0.6:1.6,1);
+  if(state.served%4===0) state.level++;
+  drawHUD(); state.order=null; bubble.visible=false;
+  setTimeout(()=>{ if(!state.over) newGhost(); },1600); }
+function fadeGhost(){ state.fades++; state.combo=0; sfx.fade();
+  state.msg='The ghost faded… 👻'; state.order=null; bubble.visible=false; drawHUD();
+  if(state.fades>=3){ state.over=true; ghost.visible=false; moon.visible=true; drawHUD(); return; }
+  setTimeout(()=>{ if(!state.over) newGhost(); },1300); }
+
+/* ---------- interaction ---------- */
+const interactives=[kettle,teapot,ghost,moon,...Object.values(jars)];
+function rootName(obj){ let o=obj; while(o){ if(o.name) return o.name; o=o.parent; } return ''; }
+function pressStart(name){ if(name==='moon'){ restart(); return; }
+  if(state.over) return;
+  if(name==='kettle'){ state.holding='kettle'; if(state.temp>=99) state.temp=0; }
+  else if(name==='teapot'){ state.holding='teapot'; if(state.steep>=99) state.steep=0; }
+  else if(name.startsWith('jar:')){ const e=name.slice(4);
+    state.extras.has(e)?state.extras.delete(e):state.extras.add(e);
+    jars[e].userData.ring.visible=state.extras.has(e); sfx.pop();
+    state.msg=(state.extras.has(e)?'Added ':'Removed ')+e; drawHUD(); }
+  else if(name==='ghost'){ serve(); } }
+function pressEnd(){ if(state.holding==='kettle'){ state.heated=true; sfx.ding();
+    state.msg='Temp '+Math.round(state.temp)+' — now steep! 🍃'; }
+  if(state.holding==='teapot'){ state.steeped=true; teapot.userData.tea.visible=true; sfx.ding();
+    state.msg='Steeped '+Math.round(state.steep)+' — extras, then serve!'; }
+  state.holding=null; drawHUD(); }
+
+const raycaster=new THREE.Raycaster(), tmpM=new THREE.Matrix4();
+function pickFromMatrix(matrix){ tmpM.identity().extractRotation(matrix);
+  raycaster.ray.origin.setFromMatrixPosition(matrix);
+  raycaster.ray.direction.set(0,0,-1).applyMatrix4(tmpM);
+  const hits=raycaster.intersectObjects(interactives,true);
+  return hits.length?rootName(hits[0].object):''; }
+
+for(let i=0;i<2;i++){ const c=renderer.xr.getController(i);
+  const line=new THREE.Line(new THREE.BufferGeometry().setFromPoints(
+    [new THREE.Vector3(0,0,0),new THREE.Vector3(0,0,-4)]),
+    new THREE.LineBasicMaterial({color:0x7fe7dc,transparent:true,opacity:0.7}));
+  c.add(line);
+  c.addEventListener('selectstart',()=>pressStart(pickFromMatrix(c.matrixWorld)));
+  c.addEventListener('selectend',pressEnd);
+  rig.add(c); }
+
+let flat=false; const mouse=new THREE.Vector2();
+function flatPick(e){ mouse.set((e.clientX/innerWidth)*2-1,-(e.clientY/innerHeight)*2+1);
+  raycaster.setFromCamera(mouse,camera);
+  const hits=raycaster.intersectObjects(interactives,true);
+  return hits.length?rootName(hits[0].object):''; }
+renderer.domElement.addEventListener('pointerdown',e=>{ if(flat) pressStart(flatPick(e)); });
+addEventListener('pointerup',()=>{ if(flat) pressEnd(); });
+
+/* ---------- XR: separate Enter VR / Enter AR ---------- */
+async function startXR(mode){ try{
+  const session=await navigator.xr.requestSession(mode,{
+    optionalFeatures:['local-floor','bounded-floor','hand-tracking']});
+  sessionMode = mode==='immersive-ar' ? 'ar' : 'vr';
+  await renderer.xr.setSession(session);
+  harbour.visible = sessionMode!=='ar';           /* AR: passthrough room, no harbour walls */
+  scene.background = sessionMode==='ar' ? null : new THREE.Color(0x07131f);
+  moon.visible = sessionMode!=='ar' || state.over;
+  document.getElementById('ui').style.display='none';
+  session.addEventListener('end',()=>{ sessionMode='flat'; harbour.visible=true;
+    scene.background=new THREE.Color(0x07131f); moon.visible=true;
+    document.getElementById('ui').style.display='flex'; });
+ }catch(e){ document.getElementById('hint').textContent='Could not start '+mode+': '+e.message; } }
+(async()=>{ const hint=document.getElementById('hint');
+  if(!navigator.xr){ hint.textContent='No WebXR here — flat mode works, or open in Quest Browser for VR/AR.'; return; }
+  const [vr,ar]=await Promise.all([
+    navigator.xr.isSessionSupported('immersive-vr').catch(()=>false),
+    navigator.xr.isSessionSupported('immersive-ar').catch(()=>false)]);
+  const bVR=document.getElementById('btnVR'), bAR=document.getElementById('btnAR');
+  bVR.disabled=!vr; bAR.disabled=!ar;
+  bVR.onclick=()=>startXR('immersive-vr');
+  bAR.onclick=()=>startXR('immersive-ar');
+  hint.textContent = (vr||ar) ? 'Headset ready — VR = harbour night, AR = ghosts in your room.'
+                              : 'WebXR present but no immersive mode — try Quest Browser.'; })();
+document.getElementById('btnFlat').onclick=()=>{ flat=true;
+  document.getElementById('ui').style.display='none';
+  document.getElementById('flat').style.display='block'; };
+
+/* ---------- loop ---------- */
+const clock=new THREE.Clock();
+newGhost();
+renderer.setAnimationLoop(()=>{ const dt=Math.min(clock.getDelta(),0.05), t=clock.elapsedTime;
+  if(beamPivot && harbour.visible) beamPivot.rotation.y=t*0.35;
+  if(state.holding==='kettle'){ state.temp=Math.min(100,state.temp+dt*38); if(Math.random()<0.3)sfx.heat(); }
+  if(state.holding==='teapot'){ state.steep=Math.min(100,state.steep+dt*30); }
+  kettle.userData.glow.material.emissiveIntensity=state.temp/100*2.2;
+  if(state.order){ setGauge(tempGauge,state.temp,state.order.temp);
+    setGauge(steepGauge,state.steep,state.order.strength);
+    state.patience-=dt;
+    const frac=Math.max(0,state.patience/state.patienceMax);
+    ghost.userData.ring.scale.setScalar(0.4+0.6*frac);
+    ghost.userData.ring.material.color.setHSL(frac*0.45,0.9,0.6);
+    ghost.userData.mat.opacity=0.35+0.5*frac;
+    if(state.patience<=0) fadeGhost(); }
+  state.ghostT+=dt;
+  const drift=Math.min(1,state.ghostT/2.5);
+  ghost.position.set(0.55,1.45+Math.sin(t*1.6)*0.06,-3.4+drift*0.9);
+  bubble.position.set(ghost.position.x,ghost.position.y+0.85,ghost.position.z);
+  if(state.react>0){ state.react-=dt; ghost.rotation.y=Math.sin(t*14)*0.25; } else ghost.rotation.y=0;
+  moon.rotation.y=t*0.1;
+  if(flat && sessionMode==='flat'){ camera.position.set(Math.sin(t*0.05)*0.15,1.55,0.4);
+    camera.lookAt(0,1.25,-2); }
+  renderer.render(scene,camera); });
+addEventListener('resize',()=>{ camera.aspect=innerWidth/innerHeight;
+  camera.updateProjectionMatrix(); renderer.setSize(innerWidth,innerHeight); });
+</script></body></html>
